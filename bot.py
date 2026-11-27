@@ -218,6 +218,9 @@ def ytdlp_full(url):
     ck = os.environ.get("COOKIES_FILE")
     if ck and os.path.exists(ck):
         opts["cookiefile"] = ck
+    yp = os.environ.get("YT_PROXY")
+    if yp and re.search(r"(youtube\.com|youtu\.be)/", url):
+        opts["proxy"] = yp
     with yt_dlp.YoutubeDL(opts) as y:
         info = y.extract_info(url, download=True)
     f = sorted(glob.glob(os.path.join(tmp, "*")), key=os.path.getsize)[-1]
