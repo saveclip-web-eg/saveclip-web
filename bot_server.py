@@ -122,6 +122,7 @@ def sweeper():
 
 
 if __name__ == "__main__":
+    bot.start_users()
     threading.Thread(target=sweeper, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     threading.Thread(target=lambda: (time.sleep(2), setup_webhook()), daemon=True).start()
