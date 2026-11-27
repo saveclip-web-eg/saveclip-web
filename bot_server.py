@@ -1,7 +1,7 @@
 """SaveClip public server version: webhook mode, single-video links only (no /account, no phone storage).
 Env: BOT_TOKEN (required), WEBHOOK_SECRET (optional, derived from the token if missing), PUBLIC_URL or RENDER_EXTERNAL_URL, PORT.
 """
-import os, sys, json, time, hmac, hashlib, threading
+import os, sys, json, time, hmac, hashlib, threading, shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import bot
@@ -62,6 +62,22 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self):
+        if self.path.startswith("/diag"):   # owner-only self test from the server's own IP: /diag?key=<WEBHOOK_SECRET>&u=<url>
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(self.path).query)
+            if not hmac.compare_digest((q.get("key") or [""])[0], SECRET):
+                return self._send(403, b"forbidden")
+            out = []
+            for u in q.get("u", [])[:6]:
+                t0 = time.time()
+                try:
+                    p, meta = bot.get_video(u)
+                    out.append({"url": u, "ok": True, "bytes": os.path.getsize(p), "plat": bot.platform(u), "secs": round(time.time() - t0, 1),
+                                "has_desc": bool(meta.get("desc") or meta.get("title"))})
+                    shutil.rmtree(os.path.dirname(p), ignore_errors=True)
+                except Exception as e:
+                    out.append({"url": u, "ok": False, "err": str(e)[:160], "secs": round(time.time() - t0, 1)})
+            return self._send(200, json.dumps(out, ensure_ascii=False).encode())
         self._send(200, b"SaveClip ok")   # health / keep-alive ping
 
     do_HEAD = do_GET
