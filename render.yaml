@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: saveclip-web
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: BOT_NAME
+        value: "@VoltSaveWeb_bot"
+      - key: WEBHOOK_SECRET
+        generateValue: true
