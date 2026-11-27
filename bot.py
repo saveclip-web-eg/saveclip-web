@@ -986,6 +986,97 @@ def is_owner(m):
 OWNER_ONLY = "🔒 تحميل الحسابات وحفظها على الموبايل متاح لصاحب البوت فقط. تحميل الفيديوهات العادية متاح للكل: ابعت لينك."
 
 
+# ---------- users counter (persisted) ----------
+USERS_FILE = os.environ.get("USERS_FILE") or os.path.join(os.path.expanduser("~"), "saveclip_users.json")
+STORE_CHAT = os.environ.get("STORE_CHAT")   # optional private channel id: durable backup on Telegram itself (free)
+USERS = {}          # str(chat_id) -> first_seen unix time
+_ULOCK = threading.Lock()
+_USAVE = {"dirty": False}
+
+
+def _users_load():
+    try:
+        with open(USERS_FILE) as f:
+            USERS.update(json.load(f))
+    except Exception:
+        pass
+    if STORE_CHAT:
+        try:
+            ch = tg("getChat", chat_id=STORE_CHAT)
+            doc = ((ch.get("result") or {}).get("pinned_message") or {}).get("document")
+            if doc:
+                fp = tg("getFile", file_id=doc["file_id"])["result"]["file_path"]
+                data = requests.get("https://api.telegram.org/file/bot%s/%s" % (TOKEN, fp), timeout=30).json()
+                for k, v in data.items():
+                    USERS.setdefault(k, v)
+        except Exception as e:
+            print("users restore failed:", str(e)[:100])
+
+
+def _users_flush():
+    try:
+        with _ULOCK:
+            snap = dict(USERS)
+        with open(USERS_FILE, "w") as f:
+            json.dump(snap, f)
+    except Exception as e:
+        print("users save failed:", str(e)[:100])
+
+
+def _store_push():
+    if not STORE_CHAT:
+        return
+    try:
+        old = (tg("getChat", chat_id=STORE_CHAT).get("result") or {}).get("pinned_message") or {}
+        with _ULOCK:
+            body = json.dumps(USERS).encode()
+        r = requests.post("https://api.telegram.org/bot%s/sendDocument" % TOKEN, data={"chat_id": STORE_CHAT},
+                          files={"document": ("users.json", body)}, timeout=60).json()
+        mid = r["result"]["message_id"]
+        tg("pinChatMessage", chat_id=STORE_CHAT, message_id=mid, disable_notification=True)
+        if old.get("message_id"):
+            tg("deleteMessage", chat_id=STORE_CHAT, message_id=old["message_id"])
+    except Exception as e:
+        print("store push failed:", str(e)[:100])
+
+
+def _users_saver():
+    last_push = 0
+    while True:
+        time.sleep(20)
+        if _USAVE["dirty"]:
+            _USAVE["dirty"] = False
+            _users_flush()
+            if time.time() - last_push > 120:
+                last_push = time.time(); _store_push()
+            else:
+                _USAVE["dirty"] = True
+
+
+def track_user(chat):
+    k = str(chat)
+    if k not in USERS:
+        with _ULOCK:
+            USERS[k] = int(time.time())
+        _USAVE["dirty"] = True
+
+
+def users_count():
+    return len(USERS)
+
+
+def stats_text():
+    now = time.time()
+    day = sum(1 for v in USERS.values() if now - v < 86400)
+    week = sum(1 for v in USERS.values() if now - v < 7 * 86400)
+    return "📊 إحصائيات SaveClip\n👥 إجمالي المستخدمين: %d\n🆕 آخر 24 ساعة: %d\n🗓 آخر 7 أيام: %d" % (len(USERS), day, week)
+
+
+def start_users():
+    _users_load()
+    threading.Thread(target=_users_saver, daemon=True).start()
+
+
 def handle_update(u):
     try:
         if "callback_query" in u:
@@ -998,8 +1089,11 @@ def handle_update(u):
         text = m.get("text", "")
         if not chat:
             return
+        track_user(chat)
         if ALLOWED and uid not in ALLOWED:
             say(chat, "البوت خاص."); return
+        if text.startswith("/stats"):
+            say(chat, stats_text()); return
         if text.startswith("/terms"):
             say(chat, TERMS); return
         if text.startswith("/move"):
@@ -1079,7 +1173,7 @@ def handle_update(u):
         if MODE.get(chat) == "account" and URL_RE.search(text):
             threading.Thread(target=handle_profile_link, args=(chat, URL_RE.findall(text)[0]), daemon=True).start(); return
         if text.startswith("/start") or text.startswith("/help"):
-            say(chat, "أهلًا في SaveClip 👋\nابعتلي لينك فيديو من TikTok أو Instagram أو Facebook أو YouTube وهنزله لك بأعلى جودة مع الوصف والهاشتاجات، وتحت الفيديو أزرار: 🎵 MP3 · ✂️ قص مقطع · 📋 نسخ الكابشن · 🖼 الغلاف.\n\n\nWelcome to SaveClip 👋\nSend a video link (TikTok, Instagram, Facebook, YouTube) and get it in the best quality with caption and hashtags, plus buttons for MP3, clip cutting, copy caption and cover.\n\nللتواصل / Contact: @sheta28\n\n" + TERMS)
+            say(chat, "أهلًا في SaveClip 👋\nابعتلي لينك فيديو من TikTok أو Instagram أو Facebook أو YouTube أو X (تويتر) أو Pinterest أو Snapchat أو SoundCloud وهنزله لك بأعلى جودة مع الوصف والهاشتاجات، وتحت الفيديو أزرار: 🎵 MP3 · ✂️ قص مقطع · 📋 نسخ الكابشن · 🖼 الغلاف.\n\n\nWelcome to SaveClip 👋\nSend a video link (TikTok, Instagram, Facebook, YouTube, X/Twitter, Pinterest, Snapchat, SoundCloud) and get it in the best quality with caption and hashtags, plus buttons for MP3, clip cutting, copy caption and cover.\n\nللتواصل / Contact: @sheta28\n\n👥 " + str(users_count()) + " مستخدم / users\n\n" + TERMS)
             return
         if chat in PENDING:
             t = TIME_RE.match(text)
@@ -1125,6 +1219,7 @@ def single_instance():
 
 
 def main():
+    start_users()
     single_instance()
     try:
         tg("setMyCommands", commands=json.dumps([{"command": "start", "description": "Start"},
