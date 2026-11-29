@@ -110,13 +110,70 @@ def download_to(link, name):
     return out
 
 
+FB_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"}
+FB_LOGIN_MSG = ("الفيديو ده مش عام (فيسبوك بيطلب تسجيل دخول عشان يعرضه)، فمقدرش أحمّله. "
+                "لو الفيديو عام، افتحه في المتصفح وانسخ اللينك المباشر وابعته، أو جرّب لينك تاني.")
+
+
+def _walk_redirects(url, hops=6):
+    """Follow redirects by hand so we still see the target when it ends on a login wall. Returns the last URL."""
+    cur = url
+    for _ in range(hops):
+        r = requests.get(cur, allow_redirects=False, timeout=25, headers=FB_UA)
+        loc = r.headers.get("location")
+        if r.status_code in (301, 302, 303, 307, 308) and loc:
+            cur = requests.compat.urljoin(cur, loc)
+            continue
+        break
+    return cur
+
+
+def fb_candidates(url):
+    """Other canonical forms of a Facebook video link (ids taken from login-wall / story.php redirects)."""
+    from urllib.parse import urlparse, parse_qs, unquote
+    out = []
+    q = parse_qs(urlparse(url).query)
+    nxt = unquote((q.get("next") or [""])[0])
+    if nxt:
+        q = parse_qs(urlparse(nxt).query)
+    sid = (q.get("story_fbid") or q.get("v") or [None])[0]
+    uid = (q.get("id") or [None])[0]
+    if sid:
+        out += ["https://www.facebook.com/watch/?v=%s" % sid, "https://www.facebook.com/reel/%s" % sid]
+        if uid:
+            out.append("https://www.facebook.com/%s/videos/%s" % (uid, sid))
+    return out
+
+
+def fb_og_url(url):
+    """Facebook share links: Facebook sends a login wall to plain clients, but a link-preview bot gets the page with its canonical og:url."""
+    import html as _h
+    try:
+        b = requests.get(url, headers={"User-Agent": "Twitterbot/1.0"}, timeout=25).text
+        m = re.search(r'property="og:url" content="([^"]+)"', b)
+        if m:
+            u = _h.unescape(m.group(1))
+            if "facebook.com" in u and "/login" not in u:
+                return u
+    except Exception as e:
+        print("fb og:url failed:", str(e)[:100])
+    return None
+
+
 def resolve(url):
-    """Follow redirects for short/share links (facebook.com/share/..., fb.watch, vm.tiktok.com, pin.it)."""
+    """Follow redirects for short/share links (facebook.com/share/..., fb.watch, vm.tiktok, pin.it)."""
+    if re.search(r"facebook\.com/share/|fb\.watch", url):
+        og = fb_og_url(url)
+        if og:
+            return og
     if re.search(r"facebook\.com/share/|fb\.watch|vm\.tiktok|vt\.tiktok|pin\.it|t\.co/|/s/", url):
         try:
-            r = requests.get(url, allow_redirects=True, timeout=25, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537.36"})
-            if r.url and "login" not in r.url:
-                return r.url
+            last = _walk_redirects(url)
+            if last and last != url:
+                if "facebook.com" in url or "fb.watch" in url:
+                    return last   # may be a login wall: get_video turns it into candidates / a clear message
+                if "login" not in last:
+                    return last
         except Exception as e:
             print("resolve failed:", e)
     return url
@@ -177,6 +234,20 @@ def get_video(url):
                               "thumb": vids[0].get("thumbnail_url"), "ts": d.get("created_timestamp")}
         except Exception as e:
             print("fxtwitter failed:", e)
+    if re.search(r"facebook\.com|fb\.watch|fb\.com", url):
+        errs = []
+        tries = [u for u in ([url] + fb_candidates(url)) if "/login" not in u.split("?")[0]]
+        for t in tries:
+            try:
+                f, info = ytdlp_full(t)
+                return f, {"title": info.get("title") or "", "desc": info.get("description") or info.get("title") or "",
+                           "user": info.get("uploader") or info.get("channel") or "", "thumb": info.get("thumbnail"), "ts": info.get("timestamp")}
+            except Exception as e:
+                errs.append(str(e))
+                print("fb yt-dlp failed:", t[:80], str(e)[:100])
+        if any(k in " ".join(errs) for k in ("registered users", "Cannot parse data", "login", "Unsupported URL", "private")) or "/login" in url:
+            raise RuntimeError(FB_LOGIN_MSG)
+        raise RuntimeError(errs[-1][-150:] if errs else FB_LOGIN_MSG)
     try:
         f, info = ytdlp_full(url)
         return f, {"title": info.get("title") or "", "desc": info.get("description") or info.get("title") or "",
@@ -426,6 +497,25 @@ def save_to_phone(path, meta, folder, idx=1, acct="video", url="", w=2):
     return dest
 
 
+def auto_save_gallery(path, meta, url):
+    """Phone version only: keep a copy of every downloaded video in the gallery (DCIM/SaveClip). No-op on a server (no phone storage)."""
+    try:
+        root = storage_root()
+        if not root or os.environ.get("AUTO_SAVE_GALLERY", "1") == "0":
+            return None
+        folder = os.path.join(root, "DCIM", "SaveClip")
+        os.makedirs(folder, exist_ok=True)
+        ext = os.path.splitext(path)[1] or ".mp4"
+        base = "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), short_id(url, meta))
+        dest = os.path.join(folder, base + ext)
+        shutil.copy2(path, dest)
+        scan_media(dest)
+        return dest
+    except Exception as e:
+        log("auto save failed:", str(e)[:120])
+        return None
+
+
 def handle_link(chat, url, bulk=None, idx=1, acct="video", w=2):
     cleanup_jobs()
     wait = None if bulk else say(chat, "⏳ جاري التحميل...").get("result", {}).get("message_id")
@@ -453,6 +543,8 @@ def handle_link(chat, url, bulk=None, idx=1, acct="video", w=2):
                 return
         if path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
             files = [f for f in meta.get("files", [path]) if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))][:10]
+            for f in files:
+                auto_save_gallery(f, meta, url)
             for i, f in enumerate(files):
                 with open(f, "rb") as fh:
                     tg("sendPhoto", chat_id=chat, caption=("✅ تم التحميل من %s\n🤖 %s" % (platform(url), BOT_NAME)) if i == 0 else "",
@@ -484,6 +576,7 @@ def handle_link(chat, url, bulk=None, idx=1, acct="video", w=2):
         with open(path, "rb") as fh:
             tg("sendVideo", chat_id=chat, caption=caption, parse_mode="HTML", reply_markup=keyboard(key),
                supports_streaming="true", files={"video": fh})
+        auto_save_gallery(path, meta, url)
         if desc:
             threading.Thread(target=send_copy, args=(chat, desc), daemon=True).start()
     except Exception as e:
