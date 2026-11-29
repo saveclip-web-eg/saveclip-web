@@ -11,7 +11,9 @@ PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_UR
 SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(("wh:" + bot.TOKEN).encode()).hexdigest()[:48]
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))   # 512 MB RAM: keep this small
 bot.BOT_NAME = os.environ.get("BOT_NAME", bot.BOT_NAME)
-bot.OWNERS = set()                       # no bulk/phone features on the server
+bot.OWNERS = {x.strip().lower().lstrip("@") for x in os.environ.get("SERVER_OWNERS", "sheta28").split(",") if x.strip()}   # only the owner gets /account here
+BULK_MAX = int(os.environ.get("SERVER_BULK_MAX", "20"))   # videos per account job (free server limits)
+BULKING = set()
 bot.record_history = lambda *a, **k: None  # server disk is temporary and users' links are not stored
 
 SLOTS = threading.BoundedSemaphore(MAX_PARALLEL)
@@ -35,7 +37,7 @@ def rate_ok(chat, now=None):
             for k in [k for k, v in RATE.items() if not v or now - v[-1] >= 3600]:
                 RATE.pop(k, None)
         return True
-PHONE_ONLY = ("/account", "/resume", "/move", "/rescan", "/history")
+PHONE_ONLY = ("/resume", "/move", "/rescan", "/history")
 PHONE_ONLY_MSG = "هذه الميزة (تحميل حسابات كاملة/سجل) متاحة في نسخة صاحب البوت فقط. هنا: ابعت لينك فيديو واحد وهنزله لك."
 
 _orig_handle_link = bot.handle_link
@@ -64,13 +66,76 @@ def limited_handle_link(chat, url, **kw):
 bot.handle_link = limited_handle_link
 
 
+def server_bulk(chat, k):
+    """Owner-only: send the latest videos of a profile into the chat, one by one (nothing is stored on the server)."""
+    import requests as _rq
+    st = bot.LISTS.pop(chat, None)
+    if k == 0:
+        bot.say(chat, "تم الإلغاء."); return
+    if not st:
+        bot.say(chat, "انتهت الجلسة. ابدأ من /account"); return
+    with BUSY_LOCK:
+        if chat in BULKING:
+            bot.say(chat, "في تحميل حساب شغال دلوقتي. استنى يخلص أو اضغط /stop."); return
+        BULKING.add(chat)
+    try:
+        bot.STOP.discard(chat)
+        n = BULK_MAX if k == "all" else min(int(k), BULK_MAX)
+        note = "" if (k != "all" and int(k) <= BULK_MAX) else "\n(الحد الأقصى على السيرفر %d فيديو في المرة. للأكتر استخدم نسخة الموبايل.)" % BULK_MAX
+        head = bot.say(chat, "🔎 بجمع آخر %d فيديو من الحساب...%s" % (n, note)).get("result", {}).get("message_id")
+        try:
+            _, urls = bot.list_profile(st["url"], n)
+        except Exception as e:
+            bot.say(chat, "❌ ما قدرتش أقرا الحساب من السيرفر (المنصات بتحجب عناوين السيرفرات أحيانًا): " + str(e)[:140]); return
+        if not urls:
+            bot.say(chat, "❌ ما لقيتش فيديوهات عامة."); return
+        ok = fail = 0
+        for i, u in enumerate(urls, 1):
+            if chat in bot.STOP:
+                bot.STOP.discard(chat); bot.say(chat, "⛔ اتوقف. اتبعت %d من %d." % (ok, len(urls))); return
+            if head:
+                bot.tg("editMessageText", chat_id=chat, message_id=head, text="⏳ فيديو %d / %d  (نجح %d، فشل %d)\nللإيقاف: /stop" % (i, len(urls), ok, fail))
+            t0 = time.time()
+            path = None
+            with SLOTS:
+                try:
+                    path, meta = bot.get_video(u)
+                    size = os.path.getsize(path)
+                    if size > bot.MAX_BYTES:
+                        raise RuntimeError("أكبر من 50MB (حد تليجرام للبوتات)")
+                    cap = "%d/%d  %s\n🤖 %s" % (i, len(urls), (meta.get("title") or "").split("\n")[0][:120], bot.BOT_NAME)
+                    with open(path, "rb") as fh:
+                        if path.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                            bot.tg("sendPhoto", chat_id=chat, caption=cap, files={"photo": fh})
+                        else:
+                            bot.tg("sendVideo", chat_id=chat, caption=cap, supports_streaming="true", files={"video": fh})
+                    ok += 1
+                except Exception as e:
+                    fail += 1
+                    bot.say(chat, "⚠️ فيديو %d فشل (%d ث): %s" % (i, time.time() - t0, bot.esc(str(e))[:150]))
+                finally:
+                    if path:
+                        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+            time.sleep(3)   # Telegram flood limit
+        if head:
+            bot.tg("editMessageText", chat_id=chat, message_id=head, text="✅ خلص: اتبعت %d من %d%s" % (ok, len(urls), (" ، فشل %d" % fail) if fail else ""))
+    finally:
+        with BUSY_LOCK:
+            BULKING.discard(chat)
+
+
+bot.run_bulk = server_bulk
+
+
 def process(u):
     m = u.get("message") or {}
     t = (m.get("text") or "").strip()
     if t.split("@")[0].split(" ")[0].lower() in PHONE_ONLY and m.get("chat"):
         bot.say(m["chat"]["id"], PHONE_ONLY_MSG); return
     cq = u.get("callback_query")
-    if cq and (cq.get("data") or "").split("|")[0] in ("bulk", "hist", "histp"):
+    if cq and (cq.get("data") or "").split("|")[0] == "bulk" and bot.is_owner(cq):
+        pass
+    elif cq and (cq.get("data") or "").split("|")[0] in ("bulk", "hist", "histp"):
         bot.tg("answerCallbackQuery", callback_query_id=cq["id"], text="غير متاح هنا"); return
     bot.handle_update(u)
 
@@ -88,6 +153,13 @@ class H(BaseHTTPRequestHandler):
             if not hmac.compare_digest((q.get("key") or [""])[0], SECRET):
                 return self._send(403, b"forbidden")
             out = []
+            for pu in q.get("p", [])[:2]:
+                t0 = time.time()
+                try:
+                    nm, ls = bot.list_profile(pu, 3)
+                    out.append({"profile": pu, "ok": True, "name": nm, "n": len(ls), "secs": round(time.time() - t0, 1)})
+                except Exception as e:
+                    out.append({"profile": pu, "ok": False, "err": str(e)[:200], "secs": round(time.time() - t0, 1)})
             for u in q.get("u", [])[:6]:
                 t0 = time.time()
                 try:
