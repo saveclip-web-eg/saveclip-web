@@ -88,9 +88,13 @@ def platform(url):
     return "الموقع"
 
 
-def tikwm_meta(url):
+TIMING = {}      # url -> {"api": s, "dl": s, "mb": MB, "src": name}
+BULK_URLS = set()  # urls being fetched by a bulk job (lower quality, faster)
+
+
+def tikwm_meta(url, hd=1):
     for attempt in range(3):
-        r = requests.post("https://www.tikwm.com/api/", data={"url": url, "hd": 1}, timeout=25, headers=UA).json()
+        r = requests.post("https://www.tikwm.com/api/", data={"url": url, "hd": hd}, timeout=25, headers=UA).json()
         d = r.get("data")
         if d:
             return d
@@ -183,21 +187,31 @@ def resolve(url):
 
 
 def _tikwm_job(url):
-    d = tikwm_meta(url)
-    path = download_to(d.get("hdplay") or d.get("play"), "video.mp4")
+    t0 = time.time()
+    bulk = url in BULK_URLS
+    d = tikwm_meta(url, 0 if bulk else 1)
+    t1 = time.time()
+    path = download_to((d.get("play") if bulk else None) or d.get("hdplay") or d.get("play"), "video.mp4")
+    t2 = time.time(); mb = os.path.getsize(path) / 1048576
+    TIMING[url] = {"src": "tikwm", "api": round(t1 - t0, 1), "dl": round(t2 - t1, 1), "mb": round(mb, 1)}
     a = d.get("author") or {}
     return path, {"title": d.get("title", ""), "desc": d.get("title", ""), "user": a.get("nickname") or a.get("unique_id", ""),
                   "thumb": d.get("cover"), "ts": d.get("create_time")}
 
 
 def _ytdlp_job(url):
+    t0 = time.time()
     f, info = ytdlp_full(url)
+    TIMING.setdefault(url, {"src": "yt-dlp", "api": 0, "dl": round(time.time() - t0, 1), "mb": round(os.path.getsize(f) / 1048576, 1)})
     return f, {"title": info.get("title") or "", "desc": info.get("description") or info.get("title") or "",
                "user": info.get("uploader") or info.get("channel") or "", "thumb": info.get("thumbnail"), "ts": info.get("timestamp")}
 
 
+TIK_SLOW = [False]   # tikwm was slow/failing last time -> start yt-dlp at once
+
+
 def race_tiktok(url, total_timeout=150):
-    """tikwm API first (fast, light). yt-dlp starts only if tikwm fails or is still busy after 6 s. First success wins."""
+    """tikwm API first; yt-dlp joins after 2.5 s (at once if tikwm was slow or failed last time). First success wins."""
     import queue
     q = queue.Queue()
     def start(name, fn):
@@ -215,14 +229,20 @@ def race_tiktok(url, total_timeout=150):
         if left <= 0:
             break
         try:
-            name, res, e = q.get(timeout=min(6, left) if not started_y else left)
+            name, res, e = q.get(timeout=min(0.01 if TIK_SLOW[0] else 2.5, left) if not started_y else left)
         except queue.Empty:
             if not started_y:
                 start("ytdlp", _ytdlp_job); started_y = True; running += 1
             continue
         running -= 1
         if res:
+            if name == "ytdlp":
+                TIK_SLOW[0] = True      # yt-dlp beat tikwm: start it at once from now on
+            elif time.time() - t0 < 4:
+                TIK_SLOW[0] = False
             return res
+        if name == "tikwm":
+            TIK_SLOW[0] = True
         errs.append("%s: %s" % (name, str(e)[:100]))
         if not started_y:
             start("ytdlp", _ytdlp_job); started_y = True; running += 1
@@ -600,7 +620,7 @@ def handle_link(chat, url, bulk=None, idx=1, acct="video", w=2):
         msg = str(e)
         if bulk:
             print("bulk item failed:", msg[:120], flush=True)
-            LAST_ERR[chat] = msg.strip().replace("\n", " ")[:140]
+            LAST_ERR[(chat, idx)] = msg.strip().replace("\n", " ")[:140]
             return False
         if "Sign in to confirm" in msg:
             say(chat, "يوتيوب رافض التحميل من السيرفر ده (حماية ضد البوتات). شغّل البوت من جهازك أنت، أو حط COOKIES_FILE.")
@@ -686,6 +706,7 @@ MODE = {}      # chat -> "account" (waiting for a profile link)
 LISTS = {}     # chat -> {"urls": [...], "name": str}
 STOP = set()   # chats that asked to stop
 BULK_LIMITS = (5, 10, 20, 50)
+BULK_WORKERS = 3   # videos downloaded at the same time
 ERRS = {}
 LAST_ERR = {}     # chat -> last per-video error text
 VIDEO_TIMEOUT = 200  # seconds per video before it is skipped
@@ -969,53 +990,95 @@ def bulk_download(chat, job, root):
     done = set(job["done"])
     failed = set(job.get("failed", []))
     fails_in_row = 0
-    for i, u in enumerate(urls, 1):
-        if i in done:
-            continue
-        if chat in STOP:
-            STOP.discard(chat)
+    BULK_URLS.update(urls)
+    lock = threading.Lock()
+    state = {"active": {}, "last": "", "stop": False, "abort": False}
+    todo = [i for i in range(1, total + 1) if i not in done]
+
+    def one(i):
+        u = urls[i - 1]
+        t0 = time.time()
+        with lock:
+            state["active"][i] = t0
+        err = None
+        try:
+            ok = handle_link(chat, u, bulk=folder, idx=base + i, acct=acct, w=w)
+            if not ok:
+                err = LAST_ERR.pop((chat, base + i), "سبب غير معروف")
+        except Exception as e:
+            ok, err = False, str(e)[:140]
+        el = time.time() - t0
+        tm = TIMING.pop(u, {})
+        with lock:
+            state["active"].pop(i, None)
+            if ok:
+                done.add(i); failed.discard(i)
+                state["fails"] = 0
+                spd = (tm.get("mb", 0) / tm["dl"]) if tm.get("dl") else 0
+                state["last"] = "آخر فيديو %d: %.0f ث (%s: api %.1f ث + تحميل %.1f ث، %.1f MB، %.1f MB/ث)" % (
+                    base + i, el, tm.get("src", "?"), tm.get("api", 0), tm.get("dl", 0), tm.get("mb", 0), spd)
+                job["done"], job["failed"] = sorted(done), sorted(failed)
+            else:
+                failed.add(i)
+                state["fails"] = state.get("fails", 0) + 1
+                state["last"] = "فيديو %d فشل بعد %.0f ث" % (base + i, el)
+                job["done"], job["failed"] = sorted(done), sorted(failed)
+                if state["fails"] >= 8:
+                    state["abort"] = True
+            job["captions"] = {str(k): list(v) for k, v in CAPT.get(chat, {}).items()}
+            bulk_save(chat, job)
+        if not ok:
+            say(chat, "⚠️ فيديو %d فشل: %s" % (base + i, esc(err)[:160]))
+        elif len(done) % 10 == 0:
             threading.Thread(target=scan_media, args=(folder, 300), daemon=True).start()
-            say(chat, "⛔ اتوقف. نزل %d من %d. اكتب /resume عشان تكمّل." % (len(done), total)); return
-        if head:
-            tg("editMessageText", chat_id=chat, message_id=head, text="⏳ تحميل %d / %d  (نجح %d، فشل %d%s)\nللإيقاف: /stop" % (i, total, len(done), len(failed), ("، اتخطيت %d" % skipped) if skipped else ""))
-        LAST_ERR.pop(chat, None)
-        box = {}
-        def _work(u=u, i=i):
+
+    import queue as _q
+    pending = _q.Queue()
+    for i in todo:
+        pending.put(i)
+
+    def worker():
+        while not state["stop"] and not state["abort"]:
             try:
-                box["ok"] = handle_link(chat, u, bulk=folder, idx=base + i, acct=acct, w=w)
-            except Exception as e:
-                LAST_ERR[chat] = str(e)[-120:]; box["ok"] = False
-        t_start = time.time()
-        th = threading.Thread(target=_work, daemon=True); th.start()
-        while th.is_alive():
-            th.join(5)
-            if not th.is_alive():
+                i = pending.get_nowait()
+            except _q.Empty:
+                return
+            one(i)
+            time.sleep(BULK_DELAY)
+
+    workers = [threading.Thread(target=worker, daemon=True) for _ in range(BULK_WORKERS)]
+    for t in workers:
+        t.start()
+    t_all = time.time()
+    while True:
+        time.sleep(4)
+        with lock:
+            if pending.empty() and not state["active"]:
                 break
-            el = int(time.time() - t_start)
-            if head:
-                tg("editMessageText", chat_id=chat, message_id=head, text="⏳ جاري فيديو %d / %d  (%d ث)  | نجح %d، فشل %d\nللإيقاف: /stop" % (i, total, el, len(done), len(failed)))
-            if el > VIDEO_TIMEOUT:
-                LAST_ERR[chat] = "timeout: الفيديو أخد أكتر من %d ثانية، اتخطّيته" % VIDEO_TIMEOUT
-                box["ok"] = False
-                break
-        good = box.get("ok", False)
-        if not good:
-            ERRS.setdefault(chat, {})[i] = LAST_ERR.get(chat, "فشل غير معروف")
-            say(chat, "⚠️ فيديو %d فشل: %s" % (base + i, esc(LAST_ERR.get(chat, "سبب غير معروف"))[:160]))
-        elif len(done) % 10 == 9:
-            threading.Thread(target=scan_media, args=(folder, 300), daemon=True).start()
-        if good:
-            done.add(i); failed.discard(i); fails_in_row = 0
+        if chat in STOP:
+            STOP.discard(chat); state["stop"] = True
+        now = time.time()
+        with lock:
+            for i, t0 in list(state["active"].items()):
+                if now - t0 > VIDEO_TIMEOUT:   # give up on this one; its thread is left to finish by itself
+                    state["active"].pop(i, None); failed.add(i)
+                    state["fails"] = state.get("fails", 0) + 1
+                    say(chat, "⚠️ فيديو %d فشل: timeout بعد %d ثانية، اتخطّيته" % (base + i, VIDEO_TIMEOUT))
+                    nw = threading.Thread(target=worker, daemon=True); nw.start(); workers.append(nw)
+            act = ", ".join("%d (%d ث)" % (base + i, now - t0) for i, t0 in sorted(state["active"].items()))
+            txt = "⏳ تحميل %d / %d  | نجح %d، فشل %d\nشغال دلوقتي: %s\n%s\nللإيقاف: /stop" % (len(done) + len(failed), total, len(done), len(failed), act or "-", state["last"])
+        if head:
+            tg("editMessageText", chat_id=chat, message_id=head, text=txt)
+        if state["stop"] or state["abort"]:
+            break
+    BULK_URLS.difference_update(urls)
+    if state["stop"] or state["abort"]:
+        threading.Thread(target=scan_media, args=(folder, 300), daemon=True).start()
+        if state["stop"]:
+            say(chat, "⛔ اتوقف. نزل %d من %d. اكتب /resume عشان تكمّل." % (len(done), total))
         else:
-            failed.add(i); fails_in_row += 1
-        job["done"], job["failed"] = sorted(done), sorted(failed)
-        job["captions"] = {str(k): list(v) for k, v in CAPT.get(chat, {}).items()}
-        bulk_save(chat, job)
-        if fails_in_row >= 8:
-            threading.Thread(target=scan_media, args=(folder, 300), daemon=True).start()
             say(chat, "⚠️ 8 فيديوهات ورا بعض فشلوا (ممكن النت أو المنصة بتحجب). وقفت مؤقتًا. اكتب /resume بعد شوية عشان تكمّل من هنا.")
-            return
-        time.sleep(BULK_DELAY)
+        return
     send_captions(chat, folder, acct, urls, w, base)
     sc_done, sc_fail = scan_media(folder, 300)
     sc = sc_done > 0 or sc_fail == 0
