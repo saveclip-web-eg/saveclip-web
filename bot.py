@@ -5,6 +5,18 @@ import os, re, sys, time, json, glob, tempfile, shutil, threading, subprocess
 import requests
 
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+_TF = os.path.expanduser("~/.saveclip_token")
+if not TOKEN:   # Termux restarted without the variable: use the copy saved on the first run
+    try:
+        TOKEN = open(_TF).read().strip()
+    except Exception:
+        pass
+elif os.path.isdir(os.path.expanduser("~/storage")) or os.path.exists(os.path.expanduser("~/.termux")):
+    try:
+        if not os.path.exists(_TF) or open(_TF).read().strip() != TOKEN:
+            open(_TF, "w").write(TOKEN); os.chmod(_TF, 0o600)
+    except Exception:
+        pass
 if not TOKEN:
     sys.exit("Set BOT_TOKEN first")
 # Optional: only these Telegram user ids may use the bot (comma separated). Empty = anyone.
@@ -515,22 +527,43 @@ def scan_media(target, limit=300, progress=None):
     return done, failed
 
 
-SCAN_LOCK = threading.Lock()
+SCAN_SEEN = set()      # files already registered (or given up on) by the background indexer
+SCAN_TRIES = {}
+SCAN_FOLDERS = []
+SCAN_EV = threading.Event()
+SCAN_T = [None]
+SCAN_START = threading.Lock()
+
+
+def _scan_worker():
+    while True:
+        SCAN_EV.wait(); SCAN_EV.clear()
+        for folder in list(SCAN_FOLDERS):
+            try:
+                for r_, _, fs in os.walk(folder):
+                    for fn in sorted(fs):
+                        f = os.path.join(r_, fn)
+                        if fn.startswith(".") or f in SCAN_SEEN or fn.lower().endswith((".txt", ".part", ".ytdl")):
+                            continue
+                        if index_file(f, force=True):
+                            SCAN_SEEN.add(f)
+                        else:
+                            SCAN_TRIES[f] = SCAN_TRIES.get(f, 0) + 1
+                            if SCAN_TRIES[f] >= 3:
+                                SCAN_SEEN.add(f); log("could not register", fn)
+            except Exception as e:
+                log("scan failed", repr(e)[:100])
 
 
 def scan_soon(folder):
-    """Index the folder in the background (one scan at a time, never blocks a download). Already-indexed files are skipped fast."""
-    def run_():
-        if not SCAN_LOCK.acquire(blocking=False):
-            return   # a scan is already running; it is re-triggered after the next video
-        try:
-            time.sleep(1)
-            scan_media(folder, 500)
-        except Exception as e:
-            log("scan failed", repr(e)[:100])
-        finally:
-            SCAN_LOCK.release()
-    threading.Thread(target=run_, daemon=True).start()
+    """Background indexer: one persistent worker that registers every NEW file in the folder (each new video within seconds,
+    even while a long scan is running). Never blocks a download."""
+    with SCAN_START:
+        if folder not in SCAN_FOLDERS:
+            SCAN_FOLDERS.append(folder)
+        if not (SCAN_T[0] and SCAN_T[0].is_alive()):
+            SCAN_T[0] = threading.Thread(target=_scan_worker, daemon=True); SCAN_T[0].start()
+    SCAN_EV.set()
 
 
 def save_to_phone(path, meta, folder, idx=1, acct="video", url="", w=2, index=True):
@@ -1465,6 +1498,13 @@ def main():
         log("setMyCommands failed", e)
     offset = 0   # keep messages that arrived while the bot was down; stale ones (older than 5 min) are skipped below
     log("bot running (pid %d)" % os.getpid())
+    try:   # a download job that was cut off (phone killed the app): continue it by itself
+        for ch, jb in json.load(open(BULK_FILE, encoding="utf-8")).items():
+            if jb and len(jb.get("done", [])) < len(jb.get("urls", [])) and storage_root():
+                say(int(ch), "🔄 رجعت بعد ما الموبايل قفل البوت. بكمّل تحميل الحساب تلقائيًا من حيث وقفت.")
+                threading.Thread(target=resume_bulk, args=(int(ch),), daemon=True).start()
+    except Exception as e:
+        log("auto-resume check failed", repr(e)[:100])
     while True:
         try:
             r = requests.get(API + "getUpdates", params={"timeout": 30, "offset": offset}, timeout=45).json()
