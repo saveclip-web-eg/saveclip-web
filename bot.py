@@ -1419,8 +1419,19 @@ def single_instance():
     open(pf, "w").write(str(os.getpid()))
 
 
+def keep_awake():
+    """Termux: stop Android from freezing/killing the bot when the screen is off."""
+    try:
+        if shutil.which("termux-wake-lock"):
+            subprocess.Popen(["termux-wake-lock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log("wake-lock requested")
+    except Exception as e:
+        log("wake-lock failed", e)
+
+
 def main():
     start_users()
+    keep_awake()
     single_instance()
     try:
         tg("setMyCommands", commands=json.dumps([{"command": "start", "description": "Start"},
@@ -1428,14 +1439,7 @@ def main():
             {"command": "resume", "description": "▶️ كمّل تحميل الحساب"}, {"command": "history", "description": "📜 سجل التحميلات"}, {"command": "move", "description": "Move old files to DCIM"}, {"command": "rescan", "description": "Refresh gallery"}, {"command": "stop", "description": "Stop bulk download"}, {"command": "terms", "description": "Terms / إخلاء المسؤولية"}]))
     except Exception as e:
         log("setMyCommands failed", e)
-    # drop old backlog: skip everything that arrived before this start
-    offset = 0
-    try:
-        r = requests.get(API + "getUpdates", params={"offset": -1, "timeout": 0}, timeout=15).json()
-        for u in r.get("result", []):
-            offset = u["update_id"] + 1
-    except Exception as e:
-        log("backlog skip failed", e)
+    offset = 0   # keep messages that arrived while the bot was down; stale ones (older than 5 min) are skipped below
     log("bot running (pid %d)" % os.getpid())
     while True:
         try:
@@ -1443,9 +1447,16 @@ def main():
         except Exception as e:
             log("getUpdates error", repr(e)[:100]); time.sleep(3); continue
         if not r.get("ok"):
-            log("getUpdates not ok:", str(r)[:150]); time.sleep(3); continue
+            log("getUpdates not ok:", str(r)[:150])
+            if r.get("error_code") == 409:
+                log("another copy of the bot is polling this token; stop the other one (or this one)")
+                time.sleep(10)
+            time.sleep(3); continue
         for u in r.get("result", []):
             offset = u["update_id"] + 1
+            d = (u.get("message") or {}).get("date")
+            if d and time.time() - d > 300:
+                continue
             threading.Thread(target=handle_update, args=(u,), daemon=True).start()
 
 
