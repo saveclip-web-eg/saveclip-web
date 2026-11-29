@@ -201,7 +201,11 @@ def _tikwm_job(url):
 
 def _ytdlp_job(url):
     t0 = time.time()
-    f, info = ytdlp_full(url)
+    try:
+        f, info = ytdlp_full(url)
+    except Exception as e:
+        TIMING.setdefault(url, {})["yerr"] = str(e).replace("\n", " ")[:80]
+        raise
     TIMING.setdefault(url, {"src": "yt-dlp", "api": 0, "dl": round(time.time() - t0, 1), "mb": round(os.path.getsize(f) / 1048576, 1)})
     return f, {"title": info.get("title") or "", "desc": info.get("description") or info.get("title") or "",
                "user": info.get("uploader") or info.get("channel") or "", "thumb": info.get("thumbnail"), "ts": info.get("timestamp")}
@@ -509,6 +513,24 @@ def scan_media(target, limit=300, progress=None):
         if progress and i % 5 == 0:
             progress(i, len(files[:limit]))
     return done, failed
+
+
+SCAN_LOCK = threading.Lock()
+
+
+def scan_soon(folder):
+    """Index the folder in the background (one scan at a time, never blocks a download). Already-indexed files are skipped fast."""
+    def run_():
+        if not SCAN_LOCK.acquire(blocking=False):
+            return   # a scan is already running; it is re-triggered after the next video
+        try:
+            time.sleep(1)
+            scan_media(folder, 500)
+        except Exception as e:
+            log("scan failed", repr(e)[:100])
+        finally:
+            SCAN_LOCK.release()
+    threading.Thread(target=run_, daemon=True).start()
 
 
 def save_to_phone(path, meta, folder, idx=1, acct="video", url="", w=2, index=True):
@@ -991,6 +1013,7 @@ def bulk_download(chat, job, root):
     failed = set(job.get("failed", []))
     fails_in_row = 0
     BULK_URLS.update(urls)
+    scan_soon(folder)   # on /resume: make the videos from the earlier run visible too
     lock = threading.Lock()
     state = {"active": {}, "last": "", "stop": False, "abort": False}
     todo = [i for i in range(1, total + 1) if i not in done]
@@ -1015,8 +1038,9 @@ def bulk_download(chat, job, root):
                 done.add(i); failed.discard(i)
                 state["fails"] = 0
                 spd = (tm.get("mb", 0) / tm["dl"]) if tm.get("dl") else 0
-                state["last"] = "آخر فيديو %d: %.0f ث (%s: api %.1f ث + تحميل %.1f ث، %.1f MB، %.1f MB/ث)" % (
-                    base + i, el, tm.get("src", "?"), tm.get("api", 0), tm.get("dl", 0), tm.get("mb", 0), spd)
+                state["last"] = "آخر فيديو %d: %.0f ث (%s: api %.1f ث + تحميل %.1f ث، %.1f MB، %.2f MB/ث)%s" % (
+                    base + i, el, tm.get("src", "?"), tm.get("api", 0), tm.get("dl", 0), tm.get("mb", 0), spd,
+                    ("\nyt-dlp: " + tm["yerr"]) if tm.get("yerr") else "")
                 job["done"], job["failed"] = sorted(done), sorted(failed)
             else:
                 failed.add(i)
@@ -1029,8 +1053,8 @@ def bulk_download(chat, job, root):
             bulk_save(chat, job)
         if not ok:
             say(chat, "⚠️ فيديو %d فشل: %s" % (base + i, esc(err)[:160]))
-        elif len(done) % 10 == 0:
-            threading.Thread(target=scan_media, args=(folder, 300), daemon=True).start()
+        else:
+            scan_soon(folder)   # gallery shows each video within seconds, without slowing the downloads
 
     import queue as _q
     pending = _q.Queue()
