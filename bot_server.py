@@ -221,6 +221,23 @@ class H(BaseHTTPRequestHandler):
                     dd["ytdlp"] = "ERR " + str(e)[:160]
                 dd["ytdlp_s"] = round(time.time() - t0, 1)
                 out.append(dd)
+            if (q.get("ytf") or [""])[0]:
+                t0 = time.time(); r = {"ytf": q["ytf"][0]}
+                try:
+                    rs = bot.resolve(q["ytf"][0]); r["resolve_s"] = round(time.time() - t0, 1); t1 = time.time()
+                    box = {}
+                    def go2():
+                        try:
+                            box["p"] = bot.ytdlp_full(rs)
+                        except Exception as e:
+                            box["e"] = str(e)[:200]
+                    th = threading.Thread(target=go2, daemon=True); th.start(); th.join(60)
+                    r["done"] = not th.is_alive(); r["ytdlp_full_s"] = round(time.time() - t1, 1); r["err"] = box.get("e")
+                    if box.get("p"):
+                        r["file"] = os.path.basename(box["p"][0]); r["bytes"] = os.path.getsize(box["p"][0])
+                except Exception as e:
+                    r["err"] = str(e)[:200]
+                out.append(r)
             if (q.get("ydl") or [""])[0]:
                 import yt_dlp, tempfile as _tf
                 prog = []; t00 = time.time(); box = {}
