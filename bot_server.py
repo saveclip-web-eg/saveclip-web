@@ -194,11 +194,12 @@ def _ytdlp_updater():
             r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "--no-cache-dir", "--target", YT_DIR, "yt-dlp"],
                                capture_output=True, text=True, timeout=300)
             if r.returncode == 0:
-                if YT_DIR not in sys.path:
-                    sys.path.insert(0, YT_DIR)
-                for m in [m for m in sys.modules if m == "yt_dlp" or m.startswith("yt_dlp.")]:
-                    del sys.modules[m]
-                print("yt-dlp update check: %s -> %s" % (before, _ytdlp_version()), flush=True)
+                nv = subprocess.run([sys.executable, "-c", "import yt_dlp.version as v;print(v.__version__)"], capture_output=True, text=True,
+                                    env=dict(os.environ, PYTHONPATH=YT_DIR + os.pathsep + os.environ.get("PYTHONPATH", ""))).stdout.strip()
+                print("yt-dlp update check: running %s, newest %s" % (before, nv), flush=True)
+                if nv and nv != before:
+                    print("restarting to load the new yt-dlp", flush=True)
+                    time.sleep(5); os._exit(0)   # Render restarts the service; start.sh installs the newest at boot
             else:
                 print("yt-dlp update failed:", (r.stderr or "")[-150:], flush=True)
         except Exception as e:
