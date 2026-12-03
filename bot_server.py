@@ -221,6 +221,21 @@ class H(BaseHTTPRequestHandler):
                     dd["ytdlp"] = "ERR " + str(e)[:160]
                 dd["ytdlp_s"] = round(time.time() - t0, 1)
                 out.append(dd)
+            if (q.get("ydl") or [""])[0]:
+                import yt_dlp, tempfile as _tf
+                prog = []; t00 = time.time(); box = {}
+                def hook(d):
+                    prog.append((round(time.time() - t00, 1), d.get("status"), d.get("downloaded_bytes"), d.get("total_bytes") or d.get("total_bytes_estimate")))
+                def go():
+                    try:
+                        with yt_dlp.YoutubeDL({"outtmpl": _tf.mkdtemp() + "/%(id)s.%(ext)s", "quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 15,
+                                               "progress_hooks": [hook], "format": "b[ext=mp4][height<=720]/bv*[ext=mp4][height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b"}) as y:
+                            inf = y.extract_info(q["ydl"][0], download=True)
+                        box["fmt"] = inf.get("format_id"); box["fl"] = [(f.get("format_id"), f.get("vcodec"), f.get("height"), f.get("protocol"), f.get("filesize")) for f in (inf.get("formats") or [])][:8]
+                    except Exception as e:
+                        box["err"] = str(e)[:300]
+                th = threading.Thread(target=go, daemon=True); th.start(); th.join(40)
+                out.append({"ydl": q["ydl"][0], "done": not th.is_alive(), "prog_n": len(prog), "prog_last": prog[-3:], "prog_first": prog[:2], "box": box, "yt_dlp": getattr(yt_dlp.version, "__version__", "?")})
             for pu in q.get("p", [])[:2]:
                 t0 = time.time()
                 try:
