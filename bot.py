@@ -331,6 +331,31 @@ def gdl(url):
     return files[0], {"title": "", "desc": "", "user": "", "thumb": None, "ts": None, "files": files}
 
 
+def ensure_h264(path):
+    """Telegram and many phone galleries can't decode AV1/VP9/HEVC (black player / broken thumbnail).
+    Re-encode to H.264+AAC mp4 when the downloaded video uses another codec."""
+    try:
+        if not path.lower().endswith((".mp4", ".mkv", ".webm", ".mov")):
+            return path
+        r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=codec_name", "-of", "csv=p=0", path])
+        codec = (r.stdout or "").strip().lower().splitlines()[0].rstrip(",") if r.stdout and r.stdout.strip() else ""
+        if codec in ("", "h264"):
+            return path
+        out = os.path.splitext(path)[0] + ".h264.mp4"
+        r = run(["ffmpeg", "-y", "-v", "error", "-i", path, "-c:v", "libx264", "-preset", "veryfast",
+                 "-crf", "22", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+                 "-movflags", "+faststart", out])
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 10000:
+            os.remove(path)
+            print("re-encoded %s -> h264" % codec)
+            return out
+        print("h264 re-encode failed:", (r.stderr or "")[:100])
+    except Exception as e:
+        print("ensure_h264:", str(e)[:100])
+    return path
+
+
 def ytdlp_full(url):
     import yt_dlp
     tmp = tempfile.mkdtemp()
@@ -347,7 +372,7 @@ def ytdlp_full(url):
     with yt_dlp.YoutubeDL(opts) as y:
         info = y.extract_info(url, download=True)
     f = sorted(glob.glob(os.path.join(tmp, "*")), key=os.path.getsize)[-1]
-    return f, info
+    return ensure_h264(f), info
 
 
 def keyboard(key):
