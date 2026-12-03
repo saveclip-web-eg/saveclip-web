@@ -16,4 +16,6 @@ else
   echo "warp setup failed, YouTube may not work"
 fi
 cd /app
+# newest yt-dlp at every boot (best effort, 90 s max); the daily updater in bot_server.py keeps it fresh while running
+timeout 90 pip install -q -U --no-cache-dir --target /tmp/ytl yt-dlp >/tmp/ytl.log 2>&1 && export PYTHONPATH=/tmp/ytl:$PYTHONPATH && echo "yt-dlp updated at boot"
 exec python bot_server.py
