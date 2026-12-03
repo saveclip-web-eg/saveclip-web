@@ -331,6 +331,9 @@ def gdl(url):
     return files[0], {"title": "", "desc": "", "user": "", "thumb": None, "ts": None, "files": files}
 
 
+ENC_LOCK = threading.Lock()
+
+
 def ensure_h264(path):
     """Telegram and many phone galleries can't decode AV1/VP9/HEVC (black player / broken thumbnail).
     Re-encode to H.264+AAC mp4 when the downloaded video uses another codec."""
@@ -343,9 +346,11 @@ def ensure_h264(path):
         if codec in ("", "h264"):
             return path
         out = os.path.splitext(path)[0] + ".h264.mp4"
-        r = run(["ffmpeg", "-y", "-v", "error", "-i", path, "-c:v", "libx264", "-preset", "veryfast",
-                 "-crf", "22", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-                 "-movflags", "+faststart", out])
+        with ENC_LOCK:   # one re-encode at a time, low memory (Render free tier has 512MB)
+            r = run(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", path, "-vf", "scale=-2:'min(720,ih)'",
+                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+                     "-x264-params", "rc-lookahead=0:threads=1:sync-lookahead=0",
+                     "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out])
         if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 10000:
             os.remove(path)
             print("re-encoded %s -> h264" % codec)
