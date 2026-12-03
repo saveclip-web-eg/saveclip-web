@@ -166,6 +166,49 @@ def server_bulk(chat, k):
             BULKING.discard(chat)
 
 
+YT_DIR = "/tmp/ytl"
+SELF_TEST = [   # public links that worked in the Dec 3 audit; /diag?sweep=1 runs them all
+    "https://vt.tiktok.com/ZSsbfdfP6",
+    "https://www.facebook.com/share/r/1FYsPVcdKG/",
+    "https://twitter.com/freethenipple/status/643211948184596480",
+    "https://instagram.com/p/aye83DjauH/",
+    "https://soundcloud.com/ethmusic/lostin-powers-she-so-heavy",
+]
+
+
+def _ytdlp_version():
+    try:
+        import yt_dlp
+        return getattr(yt_dlp.version, "__version__", "?")
+    except Exception:
+        return "?"
+
+
+def _ytdlp_updater():
+    """Once a day: pip-install the newest yt-dlp into /tmp/ytl and make the next import use it (free, no redeploy)."""
+    import subprocess
+    time.sleep(600)
+    while True:
+        try:
+            before = _ytdlp_version()
+            r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "--no-cache-dir", "--target", YT_DIR, "yt-dlp"],
+                               capture_output=True, text=True, timeout=300)
+            if r.returncode == 0:
+                if YT_DIR not in sys.path:
+                    sys.path.insert(0, YT_DIR)
+                for m in [m for m in sys.modules if m == "yt_dlp" or m.startswith("yt_dlp.")]:
+                    del sys.modules[m]
+                print("yt-dlp update check: %s -> %s" % (before, _ytdlp_version()), flush=True)
+            else:
+                print("yt-dlp update failed:", (r.stderr or "")[-150:], flush=True)
+        except Exception as e:
+            print("yt-dlp updater:", str(e)[:100], flush=True)
+        time.sleep(24 * 3600)
+
+
+threading.Thread(target=_ytdlp_updater, daemon=True).start()
+
+
 bot.run_bulk = server_bulk
 
 
@@ -221,6 +264,20 @@ class H(BaseHTTPRequestHandler):
                     dd["ytdlp"] = "ERR " + str(e)[:160]
                 dd["ytdlp_s"] = round(time.time() - t0, 1)
                 out.append(dd)
+            if (q.get("sweep") or [""])[0]:
+                res = []
+                for su in SELF_TEST:
+                    t0 = time.time()
+                    try:
+                        p, meta = bot.get_video(su)
+                        import subprocess
+                        pr = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "csv=p=0", p], capture_output=True, text=True)
+                        res.append({"u": su[:60], "ok": os.path.getsize(p) > 1000 and "video,vp9" not in pr.stdout and "video,av1" not in pr.stdout,
+                                    "streams": pr.stdout.split(), "s": round(time.time() - t0, 1)})
+                        shutil.rmtree(os.path.dirname(p), ignore_errors=True)
+                    except Exception as e:
+                        res.append({"u": su[:60], "ok": False, "err": str(e)[:100], "s": round(time.time() - t0, 1)})
+                out.append({"sweep": res, "yt_dlp": _ytdlp_version(), "failed": sum(1 for x in res if not x["ok"])})
             if (q.get("ytf") or [""])[0]:
                 t0 = time.time(); r = {"ytf": q["ytf"][0]}
                 try:
@@ -238,6 +295,22 @@ class H(BaseHTTPRequestHandler):
                 except Exception as e:
                     r["err"] = str(e)[:200]
                 out.append(r)
+            if (q.get("ytc") or [""])[0]:
+                import yt_dlp
+                for cl in (q.get("cl") or ["default"])[:1]:
+                    for useproxy in (True, False):
+                        o = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 15, "skip_download": True}
+                        if cl != "default":
+                            o["extractor_args"] = {"youtube": {"player_client": cl.split(",")}}
+                        if useproxy:
+                            o["proxy"] = os.environ.get("YT_PROXY") or ""
+                        t0 = time.time()
+                        try:
+                            with yt_dlp.YoutubeDL(o) as y:
+                                inf = y.extract_info(q["ytc"][0], download=False)
+                            out.append({"yt": cl, "proxy": useproxy, "ok": True, "fmts": len(inf.get("formats") or []), "s": round(time.time() - t0, 1)})
+                        except Exception as e:
+                            out.append({"yt": cl, "proxy": useproxy, "ok": False, "err": str(e)[:160], "s": round(time.time() - t0, 1)})
             if (q.get("ydl") or [""])[0]:
                 import yt_dlp, tempfile as _tf
                 prog = []; t00 = time.time(); box = {}
