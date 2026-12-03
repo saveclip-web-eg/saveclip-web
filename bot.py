@@ -123,9 +123,12 @@ def download_to(link, name):
         resp.raise_for_status()
         if int(resp.headers.get("Content-Length", 0) or 0) > 600 * 1024 * 1024:
             raise RuntimeError("الفيديو كبير جدًا (أكتر من 600MB)")
+        t0 = time.time()
         with open(out, "wb") as f:
             for ch in resp.iter_content(1 << 16):
                 f.write(ch)
+                if time.time() - t0 > 100:
+                    raise RuntimeError("timeout: download too slow")
     return out
 
 
@@ -226,7 +229,7 @@ def _ytdlp_job(url):
 TIK_SLOW = [False]   # tikwm was slow/failing last time -> start yt-dlp at once
 
 
-def race_tiktok(url, total_timeout=150):
+def race_tiktok(url, total_timeout=100):
     """tikwm API first; yt-dlp joins after 2.5 s (at once if tikwm was slow or failed last time). First success wins."""
     import queue
     q = queue.Queue()
@@ -332,6 +335,29 @@ def gdl(url):
 
 
 ENC_LOCK = threading.Lock()
+STAGE = threading.local()
+
+
+def stage(text):
+    """Optional progress hook: handle_link sets STAGE.fn to edit the 'downloading' message."""
+    fn = getattr(STAGE, "fn", None)
+    if fn:
+        try:
+            fn(text)
+        except Exception:
+            pass
+
+
+def run_ff(cmd):
+    """ffmpeg with 1 thread and a global lock: one re-encode at a time (Render free tier has 512MB)."""
+    cmd = list(cmd)
+    if cmd and cmd[0] == "ffmpeg" and "-threads" not in cmd:
+        cmd[1:1] = ["-threads", "1"]
+        if "libx264" in cmd and "-x264-params" not in cmd:
+            i = cmd.index("libx264")
+            cmd[i + 1:i + 1] = ["-x264-params", "rc-lookahead=0:threads=1:sync-lookahead=0"]
+    with ENC_LOCK:
+        return run(cmd)
 
 
 def ensure_h264(path):
@@ -346,8 +372,9 @@ def ensure_h264(path):
         if codec in ("", "h264"):
             return path
         out = os.path.splitext(path)[0] + ".h264.mp4"
-        with ENC_LOCK:   # one re-encode at a time, low memory (Render free tier has 512MB)
-            r = run(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", path, "-vf", "scale=-2:'min(720,ih)'",
+        stage("🎞 بحوّل الفيديو لصيغة تشتغل على كل الأجهزة...")
+        if True:
+            r = run_ff(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", path, "-vf", "scale=-2:'min(720,ih)'",
                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
                      "-x264-params", "rc-lookahead=0:threads=1:sync-lookahead=0",
                      "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out])
@@ -638,12 +665,42 @@ def auto_save_gallery(path, meta, url):
         return None
 
 
+def friendly_error(msg, url=""):
+    """Short, clear Arabic reason for a failed download."""
+    m = (msg or "").lower()
+    if any("\u0600" <= c <= "\u06ff" for c in (msg or "")[:30]):
+        return msg.strip()      # already a clear Arabic message
+    if "sign in to confirm" in m or "not a bot" in m:
+        return "يوتيوب رافض التحميل من السيرفر ده (حماية ضد البوتات). جرب لينك تاني أو حاول بعد شوية."
+    if "login" in m or "registered users" in m or "private" in m or "log in" in m or "cannot parse data" in m:
+        return "الفيديو ده خاص أو بيطلب تسجيل دخول، فمقدرش أحمّله. لازم يكون عام."
+    if "unavailable" in m or "removed" in m or "deleted" in m or "not exist" in m or "404" in m or "no video" in m:
+        return "الفيديو ده اتحذف أو مش متاح. اتأكد من اللينك."
+    if "unsupported url" in m or "no video formats" in m or "unable to extract" in m:
+        return "اللينك ده مش مدعوم أو مفيهوش فيديو. ابعت لينك فيديو مباشر."
+    if "timeout" in m or "timed out" in m:
+        return "التحميل أخد وقت طويل وانقطع. جرب تبعت اللينك تاني."
+    if "429" in m or "too many" in m or "rate" in m:
+        return "المنصة حاظرة الطلبات مؤقتًا. جرب بعد دقيقتين."
+    if "geo" in m or "country" in m or "not available in your" in m:
+        return "الفيديو ده محجوب في بلد السيرفر."
+    if "age" in m and "restrict" in m:
+        return "الفيديو ده للكبار فقط وبيطلب تسجيل دخول."
+    return "حصل خطأ غير متوقع. جرب تبعت اللينك تاني بعد شوية."
+
+
 def handle_link(chat, url, bulk=None, idx=1, acct="video", w=2):
     cleanup_jobs()
     wait = None if bulk else say(chat, "⏳ جاري التحميل...").get("result", {}).get("message_id")
     tg("sendChatAction", chat_id=chat, action="upload_video")
+    if wait:
+        STAGE.fn = lambda t: tg("editMessageText", chat_id=chat, message_id=wait, text=t)
+    else:
+        STAGE.fn = None
     try:
         path, meta = get_video(url)
+        if wait:
+            stage("📤 بجهّز الفيديو وبرفعه...")
         if bulk:
             dest = save_to_phone(path, meta, bulk, idx, acct, url, w, index=False)
             record_history(chat, url, meta, acct, idx, os.path.basename(dest))
@@ -655,7 +712,7 @@ def handle_link(chat, url, bulk=None, idx=1, acct="video", w=2):
             small = os.path.join(os.path.dirname(path), "small.mp4")
             dur0, _ = probe(path)
             if dur0 and dur0 <= 900:
-                run(["ffmpeg", "-y", "-i", path, "-vf", "scale=-2:'min(720,ih)'", "-c:v", "libx264", "-preset", "veryfast",
+                run_ff(["ffmpeg", "-y", "-i", path, "-vf", "scale=-2:'min(720,ih)'", "-c:v", "libx264", "-preset", "veryfast",
                      "-crf", "28", "-maxrate", "2M", "-bufsize", "4M", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", small])
             if os.path.exists(small) and os.path.getsize(small) <= MAX_BYTES:
                 os.replace(small, path); size = os.path.getsize(path)
@@ -707,10 +764,8 @@ def handle_link(chat, url, bulk=None, idx=1, acct="video", w=2):
             print("bulk item failed:", msg[:120], flush=True)
             LAST_ERR[(chat, idx)] = msg.strip().replace("\n", " ")[:140]
             return False
-        if "Sign in to confirm" in msg:
-            say(chat, "يوتيوب رافض التحميل من السيرفر ده (حماية ضد البوتات). شغّل البوت من جهازك أنت، أو حط COOKIES_FILE.")
-        else:
-            say(chat, "❌ فشل التحميل. اتأكد إن اللينك عام وصحيح.\n" + msg[:200])
+        print("download failed:", platform(url), msg[:200].replace("\n", " "), flush=True)
+        say(chat, "❌ " + friendly_error(msg, url))
     finally:
         if wait:
             tg("deleteMessage", chat_id=chat, message_id=wait)
@@ -722,7 +777,7 @@ def send_copy(chat, desc):
 
 def do_mp3(chat, job):
     out = os.path.join(os.path.dirname(job["path"]), "audio.mp3")
-    run(["ffmpeg", "-y", "-i", job["path"], "-vn", "-b:a", "192k", out])
+    run_ff(["ffmpeg", "-y", "-i", job["path"], "-vn", "-b:a", "192k", out])
     if not os.path.exists(out) or os.path.getsize(out) > MAX_BYTES:
         say(chat, "❌ ما قدرتش أطلع الصوت."); return
     with open(out, "rb") as fh:
@@ -750,7 +805,7 @@ def do_cover(chat, job):
 
 def do_quality(chat, job, h):
     out = os.path.join(os.path.dirname(job["path"]), "q%d.mp4" % h)
-    run(["ffmpeg", "-y", "-i", job["path"], "-vf", "scale=-2:'min(%d,ih)'" % h, "-c:v", "libx264", "-preset", "veryfast",
+    run_ff(["ffmpeg", "-y", "-i", job["path"], "-vf", "scale=-2:'min(%d,ih)'" % h, "-c:v", "libx264", "-preset", "veryfast",
          "-crf", "26", "-c:a", "aac", "-movflags", "+faststart", out])
     if os.path.exists(out) and os.path.getsize(out) <= MAX_BYTES:
         with open(out, "rb") as fh:
@@ -774,7 +829,7 @@ def do_cut(chat, job, a, b):
     if e <= s or e - s > 180 or (dur and s >= dur):
         say(chat, "الوقت غلط. اكتبه كده: 0:05-0:20 (الحد الأقصى 3 دقايق، والفيديو مدته %s)." % fmt_dur(dur)); return
     out = os.path.join(os.path.dirname(job["path"]), "clip.mp4")
-    run(["ffmpeg", "-y", "-ss", str(s), "-to", str(e), "-i", job["path"], "-c:v", "libx264", "-preset", "veryfast",
+    run_ff(["ffmpeg", "-y", "-ss", str(s), "-to", str(e), "-i", job["path"], "-c:v", "libx264", "-preset", "veryfast",
          "-crf", "23", "-c:a", "aac", "-movflags", "+faststart", out])
     if os.path.exists(out) and os.path.getsize(out) <= MAX_BYTES:
         with open(out, "rb") as fh:
