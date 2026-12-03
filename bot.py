@@ -371,7 +371,7 @@ def ensure_h264(path):
         r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                  "stream=codec_name", "-of", "csv=p=0", path])
         codec = (r.stdout or "").strip().lower().splitlines()[0].rstrip(",") if r.stdout and r.stdout.strip() else ""
-        if codec in ("", "h264"):
+        if codec not in ("av1", "vp9", "vp8"):     # h264/hevc play fine on phones and in Telegram; only AV1/VP9 break
             return path
         out = os.path.splitext(path)[0] + ".h264.mp4"
         stage("🎞 بحوّل الفيديو لصيغة تشتغل على كل الأجهزة...")
@@ -403,6 +403,8 @@ def ytdlp_full(url):
             "format": ("b[vcodec~='^(h264|avc)'][height<=720]/bv*[vcodec~='^(h264|avc)'][height<=720]+ba[ext=m4a]/"
                        "b[ext=mp4][height<=720]/bv*[ext=mp4][height<=720]+ba[ext=m4a]/"
                        "bv*[height<=720]+ba/b")}
+    if "tiktok.com" in url:   # TikTok lists its h264 files with odd heights; they are small anyway
+        opts["format"] = "b[vcodec~='^(h264|avc)']/b[ext=mp4]/b"
     ck = os.environ.get("COOKIES_FILE")
     if ck and os.path.exists(ck):
         opts["cookiefile"] = ck
