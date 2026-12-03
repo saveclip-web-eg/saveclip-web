@@ -684,6 +684,10 @@ def friendly_error(msg, url=""):
         return "يوتيوب رافض التحميل من السيرفر ده (حماية ضد البوتات). جرب لينك تاني أو حاول بعد شوية."
     if "login" in m or "registered users" in m or "private" in m or "log in" in m or "cannot parse data" in m:
         return "الفيديو ده خاص أو بيطلب تسجيل دخول، فمقدرش أحمّله. لازم يكون عام."
+    if "blocked by network" in m or "you've been blocked" in m or "403" in m or "forbidden" in m:
+        return "المنصة حاظرة سيرفر البوت مؤقتًا للينك ده. جرب بعد شوية أو لينك تاني."
+    if "could not be found" in m or "notfounderror" in m:
+        return "الفيديو ده اتحذف أو مش موجود. اتأكد من اللينك."
     if "unavailable" in m or "removed" in m or "deleted" in m or "not exist" in m or "404" in m or "no video" in m:
         return "الفيديو ده اتحذف أو مش متاح. اتأكد من اللينك."
     if "unsupported url" in m or "no video formats" in m or "unable to extract" in m:
@@ -763,8 +767,12 @@ def handle_link(chat, url, bulk=None, idx=1, acct="video", w=2):
         lines.append("\n🤖 بواسطة: " + BOT_NAME)
         caption = "\n".join(lines)[:1024]
         with open(path, "rb") as fh:
-            tg("sendVideo", chat_id=chat, caption=caption, parse_mode="HTML", reply_markup=keyboard(key),
-               supports_streaming="true", files={"video": fh})
+            if h == 0:      # audio only (SoundCloud etc.): send as audio, not as a black video
+                tg("sendAudio", chat_id=chat, caption=caption, parse_mode="HTML",
+                   title=(meta.get("title") or "audio")[:60], performer=(meta.get("user") or "")[:40], files={"audio": fh})
+            else:
+                tg("sendVideo", chat_id=chat, caption=caption, parse_mode="HTML", reply_markup=keyboard(key),
+                   supports_streaming="true", files={"video": fh})
         auto_save_gallery(path, meta, url)
         if desc:
             threading.Thread(target=send_copy, args=(chat, desc), daemon=True).start()
@@ -788,8 +796,10 @@ def send_copy(chat, desc):
 def do_mp3(chat, job):
     out = os.path.join(os.path.dirname(job["path"]), "audio.mp3")
     run_ff(["ffmpeg", "-y", "-i", job["path"], "-vn", "-b:a", "192k", out])
-    if not os.path.exists(out) or os.path.getsize(out) > MAX_BYTES:
-        say(chat, "❌ ما قدرتش أطلع الصوت."); return
+    if not os.path.exists(out) or os.path.getsize(out) < 2000:
+        say(chat, "❌ الفيديو ده مفيهوش صوت."); return
+    if os.path.getsize(out) > MAX_BYTES:
+        say(chat, "❌ ملف الصوت أكبر من 50MB (حد تليجرام للبوتات)."); return
     with open(out, "rb") as fh:
         tg("sendAudio", chat_id=chat, title=(job["meta"].get("title") or "audio")[:60], performer=job["meta"].get("user", "")[:40],
            caption="🤖 " + BOT_NAME, files={"audio": fh})
