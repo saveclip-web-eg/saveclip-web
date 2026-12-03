@@ -43,24 +43,66 @@ PHONE_ONLY_MSG = "هذه الميزة (تحميل حسابات كاملة/سجل
 _orig_handle_link = bot.handle_link
 
 
-def limited_handle_link(chat, url, **kw):
+QUEUES = {}          # chat -> list of urls waiting behind the running one
+WATCHDOG = int(os.environ.get("WATCHDOG_SECS", "240"))
+QUEUE_MAX = int(os.environ.get("QUEUE_MAX", "8"))
+
+
+def _run_one(chat, url, **kw):
     if not rate_ok(chat):
         bot.say(chat, "وصلت للحد الأقصى للتحميلات في الساعة (%d). جرب بعد شوية." % RATE_MAX); return
+    if not SLOTS.acquire(blocking=False):
+        bot.say(chat, "⏳ السيرفر مشغول بتحميلات تانية، في الدور وهبدأ لك أول ما يفضى...")
+        SLOTS.acquire()
+    try:
+        box = {}
+        def work():
+            try:
+                box["r"] = _orig_handle_link(chat, url, **kw)
+            except Exception as e:
+                box["e"] = e
+        th = threading.Thread(target=work, daemon=True); th.start()
+        th.join(WATCHDOG)
+        if th.is_alive():      # never leave the user stuck: give up, free the slot, move to the next link
+            print("watchdog: gave up on", url[:60], flush=True)
+            bot.say(chat, "❌ التحميل أخد وقت طويل جدًا واتلغى. جرب تبعت اللينك تاني بعد شوية.")
+            return
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
+    finally:
+        SLOTS.release()
+
+
+def limited_handle_link(chat, url, **kw):
+    """One download per chat at a time; extra links wait in a short queue and run in order."""
     with BUSY_LOCK:
         if chat in BUSY:
-            bot.say(chat, "استنى لحد ما الفيديو الحالي يخلص وبعدين ابعت اللينك الجديد."); return
+            q = QUEUES.setdefault(chat, [])
+            if url in q:
+                bot.say(chat, "اللينك ده موجود في الدور بالفعل 👍"); return
+            if len(q) >= QUEUE_MAX:
+                bot.say(chat, "الدور مليان (%d لينكات). استنى شوية وابعت الباقي." % QUEUE_MAX); return
+            q.append(url)
+            bot.say(chat, "📥 اتضاف للدور (رقم %d). هبعتهولك أول ما اللي قبله يخلص." % len(q)); return
         BUSY.add(chat)
     try:
-        if not SLOTS.acquire(blocking=False):
-            bot.say(chat, "⏳ السيرفر مشغول بتحميلات تانية، في الدور وهبدأ لك أول ما يفضى...")
-            SLOTS.acquire()
-        try:
-            return _orig_handle_link(chat, url, **kw)
-        finally:
-            SLOTS.release()
+        nxt = url
+        while nxt:
+            try:
+                _run_one(chat, nxt, **kw)
+            except Exception as e:
+                print("queued item failed:", str(e)[:120], flush=True)
+            kw = {}
+            with BUSY_LOCK:
+                q = QUEUES.get(chat) or []
+                nxt = q.pop(0) if q else None
+                if not q:
+                    QUEUES.pop(chat, None)
     finally:
         with BUSY_LOCK:
             BUSY.discard(chat)
+            QUEUES.pop(chat, None)
 
 
 bot.handle_link = limited_handle_link
@@ -153,6 +195,32 @@ class H(BaseHTTPRequestHandler):
             if not hmac.compare_digest((q.get("key") or [""])[0], SECRET):
                 return self._send(403, b"forbidden")
             out = []
+            if (q.get("dbg") or [""])[0]:
+                du = (q.get("dbg") or [""])[0]
+                dd = {}
+                t0 = time.time()
+                try:
+                    dd["resolved"] = bot.resolve(du)
+                except Exception as e:
+                    dd["resolve_err"] = str(e)[:100]
+                dd["resolve_s"] = round(time.time() - t0, 1)
+                t0 = time.time()
+                try:
+                    m = bot.tikwm_meta(dd.get("resolved", du))
+                    dd["tikwm"] = "ok"; dd["tikwm_has_hd"] = bool(m.get("hdplay"))
+                except Exception as e:
+                    dd["tikwm"] = "ERR " + str(e)[:120]
+                dd["tikwm_s"] = round(time.time() - t0, 1)
+                t0 = time.time()
+                try:
+                    import yt_dlp
+                    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 15, "retries": 1}) as y:
+                        inf = y.extract_info(dd.get("resolved", du), download=False)
+                    dd["ytdlp"] = "ok " + str(inf.get("id"))
+                except Exception as e:
+                    dd["ytdlp"] = "ERR " + str(e)[:160]
+                dd["ytdlp_s"] = round(time.time() - t0, 1)
+                out.append(dd)
             for pu in q.get("p", [])[:2]:
                 t0 = time.time()
                 try:
@@ -164,11 +232,28 @@ class H(BaseHTTPRequestHandler):
                 t0 = time.time()
                 try:
                     p, meta = bot.get_video(u)
-                    out.append({"url": u, "ok": True, "bytes": os.path.getsize(p), "plat": bot.platform(u), "secs": round(time.time() - t0, 1),
-                                "has_desc": bool(meta.get("desc") or meta.get("title"))})
+                    import subprocess
+                    pr = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height:format=duration", "-of", "json", p],
+                                        capture_output=True, text=True)
+                    try:
+                        pj = json.loads(pr.stdout)
+                        vs = next((x for x in pj["streams"] if x["codec_type"] == "video"), {})
+                        au = next((x for x in pj["streams"] if x["codec_type"] == "audio"), {})
+                        info = {"vcodec": vs.get("codec_name"), "h": vs.get("height"), "acodec": au.get("codec_name"), "dur": round(float(pj["format"].get("duration", 0)), 1)}
+                    except Exception:
+                        info = {"vcodec": "?"}
+                    item = {"url": u, "ok": True, "bytes": os.path.getsize(p), "plat": bot.platform(u), "secs": round(time.time() - t0, 1),
+                            "has_desc": bool(meta.get("desc") or meta.get("title")), "over50MB": os.path.getsize(p) > bot.MAX_BYTES}
+                    item.update(info)
+                    if (q.get("m") or [""])[0] == "1":
+                        t1 = time.time(); mp = os.path.join(os.path.dirname(p), "a.mp3")
+                        bot.run_ff(["ffmpeg", "-y", "-i", p, "-vn", "-b:a", "192k", mp])
+                        item["mp3_bytes"] = os.path.getsize(mp) if os.path.exists(mp) else 0
+                        item["mp3_secs"] = round(time.time() - t1, 1)
+                    out.append(item)
                     shutil.rmtree(os.path.dirname(p), ignore_errors=True)
                 except Exception as e:
-                    out.append({"url": u, "ok": False, "err": str(e)[:160], "secs": round(time.time() - t0, 1)})
+                    out.append({"url": u, "ok": False, "err": str(e)[:160], "friendly": bot.friendly_error(str(e), u), "secs": round(time.time() - t0, 1)})
             return self._send(200, json.dumps(out, ensure_ascii=False).encode())
         self._send(200, b"SaveClip ok")   # health / keep-alive ping
 
