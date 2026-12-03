@@ -1355,6 +1355,7 @@ STORE_CHAT = os.environ.get("STORE_CHAT")   # optional private channel id: durab
 USERS = {}          # str(chat_id) -> first_seen unix time
 _ULOCK = threading.Lock()
 _USAVE = {"dirty": False}
+_RESTORED = {"ok": False}   # the Telegram backup must be read successfully before we may overwrite it
 
 
 def _users_load():
@@ -1366,12 +1367,16 @@ def _users_load():
     if STORE_CHAT:
         try:
             ch = tg("getChat", chat_id=STORE_CHAT)
+            if not ch.get("ok"):
+                raise RuntimeError("getChat failed")
             doc = ((ch.get("result") or {}).get("pinned_message") or {}).get("document")
+            _RESTORED["ok"] = True if not doc else False
             if doc:
                 fp = tg("getFile", file_id=doc["file_id"])["result"]["file_path"]
                 data = requests.get("https://api.telegram.org/file/bot%s/%s" % (TOKEN, fp), timeout=30).json()
                 for k, v in data.items():
                     USERS.setdefault(k, v)
+                _RESTORED["ok"] = True
         except Exception as e:
             print("users restore failed:", str(e)[:100])
 
@@ -1389,6 +1394,10 @@ def _users_flush():
 def _store_push():
     if not STORE_CHAT:
         return
+    if not _RESTORED["ok"]:
+        _users_load()   # retry the restore; never overwrite the backup before it was read
+        if not _RESTORED["ok"]:
+            return
     try:
         old = (tg("getChat", chat_id=STORE_CHAT).get("result") or {}).get("pinned_message") or {}
         with _ULOCK:
