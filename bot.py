@@ -348,7 +348,7 @@ def stage(text):
             pass
 
 
-def run_ff(cmd):
+def run_ff(cmd, timeout=None):
     """ffmpeg with 1 thread and a global lock: one re-encode at a time (Render free tier has 512MB)."""
     cmd = list(cmd)
     if cmd and cmd[0] == "ffmpeg" and "-threads" not in cmd:
@@ -357,6 +357,8 @@ def run_ff(cmd):
             i = cmd.index("libx264")
             cmd[i + 1:i + 1] = ["-x264-params", "rc-lookahead=0:threads=1:sync-lookahead=0"]
     with ENC_LOCK:
+        if timeout:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return run(cmd)
 
 
@@ -375,9 +377,9 @@ def ensure_h264(path):
         stage("🎞 بحوّل الفيديو لصيغة تشتغل على كل الأجهزة...")
         if True:
             r = run_ff(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-i", path, "-vf", "scale=-2:'min(720,ih)'",
-                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p",
                      "-x264-params", "rc-lookahead=0:threads=1:sync-lookahead=0",
-                     "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out])
+                     "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out], timeout=140)
         if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 10000:
             os.remove(path)
             print("re-encoded %s -> h264" % codec)
@@ -385,6 +387,11 @@ def ensure_h264(path):
         print("h264 re-encode failed:", (r.stderr or "")[:100])
     except Exception as e:
         print("ensure_h264:", str(e)[:100])
+        try:
+            if "out" in dir() and os.path.exists(out):
+                os.remove(out)
+        except Exception:
+            pass
     return path
 
 
@@ -393,7 +400,8 @@ def ytdlp_full(url):
     tmp = tempfile.mkdtemp()
     opts = {"outtmpl": os.path.join(tmp, "%(id)s.%(ext)s"), "quiet": True, "noplaylist": True, "no_warnings": True,
             "merge_output_format": "mp4", "socket_timeout": 15, "retries": 2, "concurrent_fragment_downloads": 4,
-            "format": ("b[ext=mp4][height<=720]/bv*[ext=mp4][height<=720]+ba[ext=m4a]/"
+            "format": ("b[vcodec~='^(h264|avc)'][height<=720]/bv*[vcodec~='^(h264|avc)'][height<=720]+ba[ext=m4a]/"
+                       "b[ext=mp4][height<=720]/bv*[ext=mp4][height<=720]+ba[ext=m4a]/"
                        "bv*[height<=720]+ba/b")}
     ck = os.environ.get("COOKIES_FILE")
     if ck and os.path.exists(ck):
