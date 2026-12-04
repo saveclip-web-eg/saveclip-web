@@ -1358,55 +1358,89 @@ _USAVE = {"dirty": False}
 _RESTORED = {"ok": False}   # the Telegram backup must be read successfully before we may overwrite it
 
 
+def _fetch_remote():
+    """Read the pinned backup. Returns (data_dict, pinned_message) or (None, None) when it could not be read for sure."""
+    ch = tg("getChat", chat_id=STORE_CHAT)
+    if not ch.get("ok"):
+        return None, None
+    pm = (ch.get("result") or {}).get("pinned_message") or {}
+    doc = pm.get("document")
+    if not doc:
+        return {}, pm
+    fp = tg("getFile", file_id=doc["file_id"])["result"]["file_path"]
+    data = requests.get("https://api.telegram.org/file/bot%s/%s" % (TOKEN, fp), timeout=30).json()
+    if not isinstance(data, dict):
+        return None, None
+    return data, pm
+
+
+def _merge_into_users(data):
+    """Union by user id. Existing records always win; nothing is ever removed."""
+    with _ULOCK:
+        for k, v in (data or {}).items():
+            USERS.setdefault(k, v)
+
+
 def _users_load():
     try:
         with open(USERS_FILE) as f:
-            USERS.update(json.load(f))
+            _merge_into_users(json.load(f))
     except Exception:
         pass
     if STORE_CHAT:
         try:
-            ch = tg("getChat", chat_id=STORE_CHAT)
-            if not ch.get("ok"):
-                raise RuntimeError("getChat failed")
-            doc = ((ch.get("result") or {}).get("pinned_message") or {}).get("document")
-            _RESTORED["ok"] = True if not doc else False
-            if doc:
-                fp = tg("getFile", file_id=doc["file_id"])["result"]["file_path"]
-                data = requests.get("https://api.telegram.org/file/bot%s/%s" % (TOKEN, fp), timeout=30).json()
-                for k, v in data.items():
-                    USERS.setdefault(k, v)
+            data, _pm = _fetch_remote()
+            if data is not None:
+                _merge_into_users(data)
                 _RESTORED["ok"] = True
         except Exception as e:
             print("users restore failed:", str(e)[:100])
 
 
 def _users_flush():
+    """Merge with what is already on disk, write a temp copy, then swap it in atomically."""
     try:
+        try:
+            with open(USERS_FILE) as f:
+                _merge_into_users(json.load(f))
+        except Exception:
+            pass
         with _ULOCK:
             snap = dict(USERS)
-        with open(USERS_FILE, "w") as f:
+        tmp = USERS_FILE + ".tmp"
+        with open(tmp, "w") as f:
             json.dump(snap, f)
+        os.replace(tmp, USERS_FILE)
     except Exception as e:
         print("users save failed:", str(e)[:100])
 
 
 def _store_push():
+    """Telegram backup: read the current one, merge by id, upload the merged copy, pin it, keep one dated backup per day."""
     if not STORE_CHAT:
         return
     if not _RESTORED["ok"]:
-        _users_load()   # retry the restore; never overwrite the backup before it was read
+        _users_load()   # never push before the backup was read successfully
         if not _RESTORED["ok"]:
             return
     try:
-        old = (tg("getChat", chat_id=STORE_CHAT).get("result") or {}).get("pinned_message") or {}
+        remote, old = _fetch_remote()
+        if remote is None:
+            return      # could not read the current backup: do not touch it
+        _merge_into_users(remote)
         with _ULOCK:
-            body = json.dumps(USERS).encode()
-        r = requests.post("https://api.telegram.org/bot%s/sendDocument" % TOKEN, data={"chat_id": STORE_CHAT},
-                          files={"document": ("users.json", body)}, timeout=60).json()
+            merged = dict(USERS)
+        if len(merged) < len(remote):
+            print("store push aborted: merged list shorter than backup"); return
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        body = json.dumps(merged).encode()
+        r = requests.post("https://api.telegram.org/bot%s/sendDocument" % TOKEN,
+                          data={"chat_id": STORE_CHAT, "caption": "users %s n=%d" % (day, len(merged))},
+                          files={"document": ("users-%s.json" % day, body)}, timeout=60).json()
         mid = r["result"]["message_id"]
         tg("pinChatMessage", chat_id=STORE_CHAT, message_id=mid, disable_notification=True)
-        if old.get("message_id"):
+        # the previous pinned copy stays as a dated backup, unless it is from today (then it is just a duplicate)
+        if old.get("message_id") and ("users %s" % day) in (old.get("caption") or ""):
             tg("deleteMessage", chat_id=STORE_CHAT, message_id=old["message_id"])
     except Exception as e:
         print("store push failed:", str(e)[:100])
