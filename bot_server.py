@@ -361,7 +361,7 @@ class H(BaseHTTPRequestHandler):
                 except Exception as e:
                     out.append({"url": u, "ok": False, "err": str(e)[:160], "friendly": bot.friendly_error(str(e), u), "secs": round(time.time() - t0, 1)})
             return self._send(200, json.dumps(out, ensure_ascii=False).encode())
-        self._send(200, b"SaveClip ok")   # health / keep-alive ping
+        self._send(200, b"SaveClip ok v2")   # health / keep-alive ping
 
     do_HEAD = do_GET
 
