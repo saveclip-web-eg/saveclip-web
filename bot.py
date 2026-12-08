@@ -682,6 +682,9 @@ def friendly_error(msg, url=""):
         return msg.strip()      # already a clear Arabic message
     if "sign in to confirm" in m or "not a bot" in m:
         return "يوتيوب رافض التحميل من السيرفر ده (حماية ضد البوتات). جرب لينك تاني أو حاول بعد شوية."
+    if "instagram.com" in (url or "") and ("login" in m or "redirect" in m or "cannot parse data" in m or "unable to extract" in m):
+        return ("إنستجرام حاليًا بيرفض التحميل من سيرفر البوت (أي طلب بيرجع لصفحة تسجيل دخول، وده من عند إنستجرام مش من البوت). "
+                "جرّب تبعت اللينك تاني بعد شوية، أو حمّل الفيديو من تطبيق إنستجرام على موبايلك. باقي المنصات شغالة عادي.")
     if "login" in m or "registered users" in m or "private" in m or "log in" in m or "cannot parse data" in m:
         return "الفيديو ده خاص أو بيطلب تسجيل دخول، فمقدرش أحمّله. لازم يكون عام."
     if "blocked by network" in m or "you've been blocked" in m or "403" in m or "forbidden" in m:
