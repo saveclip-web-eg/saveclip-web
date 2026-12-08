@@ -94,7 +94,7 @@ def fmt_dur(sec):
 
 def platform(url):
     for k, v in (("tiktok", "تيك توك"), ("instagram", "إنستجرام"), ("facebook", "فيسبوك"), ("fb.watch", "فيسبوك"),
-                 ("youtu", "يوتيوب"), ("pinterest", "بنترست"), ("pin.it", "بنترست"), ("twitter", "تويتر / X"), ("x.com", "تويتر / X"), ("reddit", "ريديت"), ("snapchat", "سناب شات"), ("threads", "ثريدز"), ("twitch", "تويتش"), ("likee", "لايكي")):
+                 ("youtu", "يوتيوب"), ("pinterest", "بنترست"), ("pin.it", "بنترست"), ("twitter", "تويتر / X"), ("x.com", "تويتر / X"), ("reddit", "ريديت"), ("snapchat", "سناب شات"), ("threads", "ثريدز"), ("twitch", "تويتش"), ("likee", "لايكي"), ("soundcloud", "ساوندكلاود")):
         if k in url:
             return v
     return "الموقع"
