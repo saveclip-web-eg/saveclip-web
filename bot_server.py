@@ -265,6 +265,22 @@ class H(BaseHTTPRequestHandler):
                     dd["ytdlp"] = "ERR " + str(e)[:160]
                 dd["ytdlp_s"] = round(time.time() - t0, 1)
                 out.append(dd)
+            if (q.get("net") or [""])[0]:
+                import urllib.request as _ur
+                yp = os.environ.get("YT_PROXY") or ""
+                res = {"yt_proxy_set": bool(yp), "yt_proxy": yp}
+                def _probe(proxy=None):
+                    t0 = time.time()
+                    try:
+                        op = _ur.build_opener(_ur.ProxyHandler({"http": proxy, "https": proxy})) if proxy else _ur.build_opener()
+                        ip = op.open("https://api.ipify.org", timeout=15).read().decode().strip()
+                        return {"ok": True, "ip": ip, "s": round(time.time() - t0, 1)}
+                    except Exception as e:
+                        return {"ok": False, "err": str(e)[:120], "s": round(time.time() - t0, 1)}
+                res["direct"] = _probe()
+                if yp:
+                    res["via_proxy"] = _probe(yp)
+                out.append(res)
             if (q.get("sweep") or [""])[0]:
                 res = []
                 for su in SELF_TEST:
