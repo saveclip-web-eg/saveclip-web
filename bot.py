@@ -681,7 +681,8 @@ def friendly_error(msg, url=""):
     if any("\u0600" <= c <= "\u06ff" for c in (msg or "")[:30]):
         return msg.strip()      # already a clear Arabic message
     if "sign in to confirm" in m or "not a bot" in m:
-        return "يوتيوب رافض التحميل من السيرفر ده (حماية ضد البوتات). جرب لينك تاني أو حاول بعد شوية."
+        return ("يوتيوب رافض التحميل من السيرفر ده (حماية ضد البوتات على سيرفرات الاستضافة). "
+                "جرّب بوت الموبايل @VoltSave_bot لروابط يوتيوب، أو لينك تاني من منصة تانية.")
     if "instagram.com" in (url or "") and ("login" in m or "redirect" in m or "cannot parse data" in m or "unable to extract" in m):
         return ("إنستجرام حاليًا بيرفض التحميل من سيرفر البوت (أي طلب بيرجع لصفحة تسجيل دخول، وده من عند إنستجرام مش من البوت). "
                 "جرّب تبعت اللينك تاني بعد شوية، أو حمّل الفيديو من تطبيق إنستجرام على موبايلك. باقي المنصات شغالة عادي.")
