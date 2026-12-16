@@ -681,8 +681,7 @@ def friendly_error(msg, url=""):
     if any("\u0600" <= c <= "\u06ff" for c in (msg or "")[:30]):
         return msg.strip()      # already a clear Arabic message
     if "sign in to confirm" in m or "not a bot" in m:
-        return ("يوتيوب رافض التحميل من السيرفر ده (حماية ضد البوتات على سيرفرات الاستضافة). "
-                "جرّب بوت الموبايل @VoltSave_bot لروابط يوتيوب، أو لينك تاني من منصة تانية.")
+        return "يوتيوب بيمنع التحميل من السيرفر — استخدم @VoltSave_bot لروابط يوتيوب."
     if "instagram.com" in (url or "") and ("login" in m or "redirect" in m or "cannot parse data" in m or "unable to extract" in m):
         return ("إنستجرام حاليًا بيرفض التحميل من سيرفر البوت (أي طلب بيرجع لصفحة تسجيل دخول، وده من عند إنستجرام مش من البوت). "
                 "جرّب تبعت اللينك تاني بعد شوية، أو حمّل الفيديو من تطبيق إنستجرام على موبايلك. باقي المنصات شغالة عادي.")
@@ -1360,6 +1359,25 @@ USERS = {}          # str(chat_id) -> first_seen unix time
 _ULOCK = threading.Lock()
 _USAVE = {"dirty": False}
 _RESTORED = {"ok": False}   # the Telegram backup must be read successfully before we may overwrite it
+STORE_STATE = os.environ.get("STORE_STATE") or os.path.join(os.path.dirname(USERS_FILE), "saveclip_store.json")
+
+
+def _store_ids_load():
+    """Message ids of the backups we keep in the channel, oldest first."""
+    try:
+        with open(STORE_STATE) as f:
+            return [int(x) for x in (json.load(f).get("ids") or [])]
+    except Exception:
+        return []
+
+
+def _store_ids_save(ids):
+    try:
+        with open(STORE_STATE, "w") as f:
+            json.dump({"ids": [int(i) for i in ids]}, f)
+    except Exception as e:
+        print("store state save failed:", str(e)[:80], flush=True)
+
 
 
 def _fetch_remote():
@@ -1443,9 +1461,18 @@ def _store_push():
                           files={"document": ("users-%s.json" % day, body)}, timeout=60).json()
         mid = r["result"]["message_id"]
         tg("pinChatMessage", chat_id=STORE_CHAT, message_id=mid, disable_notification=True)
-        # the previous pinned copy stays as a dated backup, unless it is from today (then it is just a duplicate)
-        if old.get("message_id") and ("users %s" % day) in (old.get("caption") or ""):
-            tg("deleteMessage", chat_id=STORE_CHAT, message_id=old["message_id"])
+        # Keep the last two backups. An older one is removed only after the new copy is uploaded and pinned,
+        # and the newest is never removed. If we cannot prove which ids are recent, we delete nothing.
+        ids = _store_ids_load()
+        if old.get("message_id") and int(old["message_id"]) not in ids:
+            ids.append(int(old["message_id"]))
+        if int(mid) not in ids:
+            ids.append(int(mid))
+        keep = ids[-2:]
+        for gone in ids[:-2]:
+            tg("deleteMessage", chat_id=STORE_CHAT, message_id=gone)
+            print("store: removed an older backup copy", gone, flush=True)
+        _store_ids_save(keep)
     except Exception as e:
         print("store push failed:", str(e)[:100])
 
